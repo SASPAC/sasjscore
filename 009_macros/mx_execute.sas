@@ -77,7 +77,8 @@
   viyaresult=WEBOUT_JSON,
   viyacontext=SAS Job Execution compute context
 );
-%local dbg pcnt fref1 fref2 webref webrefpath i webcount var platform jobds respref clearmeref;
+%local dbg pcnt fref1 fref2 webref webrefpath i webcount var platform jobds respref clearmeref
+  msgref abortmsg;
 %if &mdebug=1 %then %do;
   %put &sysmacroname entry vars:;
   %put _local_;
@@ -209,7 +210,7 @@ filename &webref "&webrefpath";
   /* proc stp gives no job status - say so rather than imply success */
   %if "&outstatus" ne "0" %then %do;
     data &outstatus;
-      length state $20 uri $256 errmsg $256 platform $10;
+      length state $256 uri $256 errmsg $256 platform $10;
       state='unknown';
       uri='';
       errmsg='proc stp returns no job status';
@@ -310,7 +311,13 @@ filename &webref "&webrefpath";
   /* the outcome, before the flow table goes away */
   %if "&outstatus" ne "0" %then %do;
     data &outstatus;
-      length state $20 uri $256 errmsg $256 platform $10;
+      /* state is copied from the flow table, so this length is a ceiling, not a
+        * target.  mp_init's strict set includes varlenchk=ERROR, so a shorter
+        * one fails the step outright: OBS=0 then switches the rest of
+        * the session to syntax check, and every later proc reports a problem
+        * that has nothing to do with it.  256 matches uri and covers a state
+        * read out of JSON. */
+      length state $256 uri $256 errmsg $32767 platform $10;
       platform='SASVIYA';
       errmsg='';
       set &jobds(keep=state uri);
@@ -320,13 +327,55 @@ filename &webref "&webrefpath";
   proc datasets lib=work nolist nowarn;
     delete &jobds;
   quit;
+  /* the abort message is not in the job state, it is in the result - so a
+    * result file is needed to read it even when the caller did not ask for one */
+  %let msgref=&outref;
+  %if "&outstatus" ne "0" and "&outref"="0" %then %do;
+    %let msgref=%mf_getuniquefileref();
+    %let clearmeref=1;
+  %end;
   /* fetch results from webout.json */
   %mv_getjobresult(uri=&uri,
     result=&viyaresult,
-    outref=&outref,
+    outref=&msgref,
     outlib=&outlib,
     mdebug=&mdebug
   )
+  /* a job that did not complete carries the abort message in its result, so
+    * errmsg is filled from there rather than left blank */
+  %if "&outstatus" ne "0" %then %do;
+    %let abortmsg=;
+    data _null_;
+      length line $32767 msg $32767;
+      retain found 0;
+      set &outstatus(keep=state);
+      if state ne 'completed' then do;
+        infile &msgref end=eof lrecl=32767;
+        do while(not eof);
+          input;
+          if found=0 and index(_infile_,'"MSG"')>0 then do;
+            line=tranwrd(_infile_,'\"','"');
+            if prxmatch('/"MSG" *: *"(.*)"/',line) then do;
+              msg=prxchange('s/.*"MSG" *: *"(.*)".*/$1/',-1,line);
+              found=1;
+            end;
+          end;
+        end;
+      end;
+      if found then call symputx('abortmsg',msg,'l');
+    run;
+    %if %superq(abortmsg) ne %then %do;
+      data &outstatus;
+        modify &outstatus;
+        errmsg=symget('abortmsg');
+        replace;
+      run;
+    %end;
+  %end;
+  /* only a ref created here may be cleared */
+  %if %length(&clearmeref)>0 %then %do;
+    filename &msgref clear;
+  %end;
 
 %end;
 %else %if &platform=SASJS %then %do;
@@ -350,7 +399,8 @@ filename &webref "&webrefpath";
   )
   %if "&outstatus" ne "0" %then %do;
     data &outstatus;
-      length state $20 uri $256 errmsg $256 platform $10;
+      length state $256 uri $256 errmsg $32767 platform $10;
+      length line $32767;
       retain state 'completed' uri '' errmsg '' platform 'SASJS' abortseen 0;
       infile &respref end=eof lrecl=32767;
       /* scan the whole response - the abort block is not always on the first
@@ -363,10 +413,15 @@ filename &webref "&webrefpath";
           abortseen=1;
         end;
         if abortseen=1 and errmsg='' and index(_infile_,'"MSG"')>0 then do;
-          /* prxchange returns its input untouched when nothing matches, which
-            * would put the whole line in errmsg */
-          if prxmatch('/"MSG" *: *"([^"]*)"/',_infile_) then
-            errmsg=prxchange('s/.*"MSG" *: *"([^"]*)".*/$1/',-1,_infile_);
+          /* a quote inside the message arrives escaped, and the capture below
+            * used to stop at it, returning the part before the first \" and
+            * dropping the rest.  The escaped pairs are unescaped first, so the
+            * value is captured whole: the match is greedy and runs to the
+            * closing quote of the value rather than to the first quote after
+            * the field name. */
+          line=tranwrd(_infile_,'\"','"');
+          if prxmatch('/"MSG" *: *"(.*)"/',line) then
+            errmsg=prxchange('s/.*"MSG" *: *"(.*)".*/$1/',-1,line);
         end;
       end;
       /* one row, whatever the response contained */

@@ -5,7 +5,7 @@
 The SASjs Macro Core library is a component of the SASjs framework.             
                                                                                 
 SHA256 digest for the latest version of `SASjsCORE` is:                         
-F*82AFBA571514540E96DB1C6E6045A3586094A23AFFFB02E3E381F0253A2AB4DA
+F*BAB00C03DFD75247267AC8EE15032EBB8E53515115CFFF9BBF2B9EB52CC16F98
                                                                                 
 [**Documentation for SASjsCORE**](https://core.sasjs.io "Documentation for SASjsCORE")                                                                          
                                                                                                                                                                 

@@ -72,6 +72,11 @@
   engine.  Example values:
     @li WEBOUT_JSON
     @li WEBOUT_TXT
+  A job whose webout is a binary file registers it under its own name -
+  `_webout.pdf`, `_webout.xlsx` and so on - and a dotted key cannot be
+  requested through this parameter.  When the requested member is absent the
+  macro falls back to the first `_WEBOUT*` member of the results that holds a
+  files uri, so a binary webout is returned without the caller naming it.
 
   @param [out] outref= (0) The output fileref to which to write the results
   @param [out] outlib= (0) The output library to which to assign the results
@@ -84,6 +89,7 @@
   <h4> SAS Macros </h4>
   @li mp_abort.sas
   @li mp_binarycopy.sas
+  @li mp_replace.sas
   @li mf_getplatform.sas
   @li mf_existfileref.sas
   @li mf_getuniquefileref.sas
@@ -99,12 +105,10 @@
     ,outref=0
     ,outlib=0
   );
-%local dbg;
 %if &mdebug=1 %then %do;
   %put &sysmacroname entry vars:;
   %put _local_;
 %end;
-%else %let dbg=*;
 
 %local oauth_bearer;
 %if &grant_type=detect %then %do;
@@ -180,15 +184,49 @@ run;
 %end;
 
 /* extract results link */
-%local lib1 resuri;
+%local lib1 resuri resname resfall want;
+%let resfall=0;
+%let want=%upcase(_&result);
 %let lib1=%mf_getuniquelibref();
 libname &lib1 JSON fileref=&fname1;
+/* The member is located by name rather than referenced by name: a results
+  * table with no such column cannot be addressed in a data step at all.  A
+  * binary webout registers itself as _webout.pdf / .xlsx / .zip, which
+  * result= cannot express, so when the requested member is missing the first
+  * _WEBOUT* column holding a files uri is taken instead - a job that
+  * registered more than one binary member cannot steer this, so only one
+  * binary member per job is supported. */
 data _null_;
   set &lib1..results;
-  call symputx('resuri',_&result,'l');
-  &dbg putlog "&sysmacroname results: " (_all_)(=);
+  array _chars{*} _character_;
+  length _name $32 _val $512;
+  do _i=1 to dim(_chars);
+    _name=vname(_chars{_i});
+    if upcase(_name)=symget('want') then do;
+      _val=_chars{_i};
+      leave;
+    end;
+  end;
+  if _val eq '' then do _i=1 to dim(_chars);
+    _name=vname(_chars{_i});
+    if _chars{_i}=:'/files/' and upcase(_name)=:'_WEBOUT' then do;
+      _val=_chars{_i};
+      call symputx('resfall',1,'l');
+      leave;
+    end;
+  end;
+  if _val ne '' then do;
+    call symputx('resuri',_val,'l');
+    call symputx('resname',_name,'l');
+  end;
+  %if &mdebug=1 %then %do;
+    putlog "&sysmacroname results: " (_all_)(=);
+  %end;
 run;
-%if "&resuri"="." %then %do;
+%if &mdebug=1 and &resfall=1 %then %do;
+  %put &sysmacroname: _&result was not registered, using &resname;
+%end;
+%if "%superq(resuri)" eq "" or "%superq(resuri)" eq "." %then %do;
   /* The requested result was not registered - typical for a canceled
     * job whose session ended before the result file was created (eg a
     * job aborted by design, or a job that failed on session creation).
@@ -218,10 +256,6 @@ run;
   %end;
   %return;
 %end;
-%mp_abort(iftrue=("&resuri"=".")
-  ,mac=&sysmacroname
-  ,msg=%str(Variable _&result did not exist in the response json)
-)
 
 /* extract results */
 %local fname2;
@@ -248,7 +282,60 @@ run;
   %mp_binarycopy(inref=&fname2,outref=&outref)
 %end;
 %if &outlib ne 0 %then %do;
-  libname &outlib JSON fileref=&fname2;
+  /* A service run through Viya job execution wraps its response in the
+    * transport envelope (>>weboutBEGIN<< ... >>weboutEND<<) - that is what the
+    * client frames the response with.  The text path in mx_execute strips it,
+    * but the JSON engine has no such step and rejects the marker on line one,
+    * which is why an aborted child's result looked unparsable when the abort
+    * object inside it was perfectly good.
+    *
+    * Detection is the strip: mp_replace copies a byte at a time, so the markers
+    * come out wherever they sit, and a smaller output than input is the answer
+    * to "was there an envelope".  Probing the first record instead would miss a
+    * marker that is not in it, which is the failure this exists to remove,
+    * and a result without an envelope keeps the direct libname. */
+  %local path2 path3 begvar endvar nil fref3 fref4 fid size2 size4;
+  %let fref3=%mf_getuniquefileref();
+  %let fref4=%mf_getuniquefileref();
+  %let path2=%sysfunc(pathname(&fname2));
+  %let path3=%sysfunc(pathname(&fref3));
+  %let begvar=%str(>>weboutBEGIN<<);
+  %let endvar=%str(>>weboutEND<<);
+  %let nil=;
+  %mp_replace(infile="&path2",findvar=begvar,replacevar=nil
+    ,outfile="&path3")
+  %mp_replace(infile="&path3",findvar=endvar,replacevar=nil
+    ,outfile="%sysfunc(pathname(&fref4))")
+  /* a copy that could not be written is not an outcome: say so, rather than
+    * handing the engine an empty file and failing at the libname instead */
+  %if %sysfunc(fexist(&fref4)) ne 1 %then %do;
+    %mp_abort(mac=&sysmacroname
+      ,msg=%str(Unable to strip the result envelope for &uri)
+    )
+  %end;
+  %let fid=%sysfunc(fopen(&fname2));
+  %let size2=%sysfunc(finfo(&fid,File Size (bytes)));
+  %let fid=%sysfunc(fclose(&fid));
+  %let fid=%sysfunc(fopen(&fref4));
+  %let size4=%sysfunc(finfo(&fid,File Size (bytes)));
+  %let fid=%sysfunc(fclose(&fid));
+  %if &size4 < &size2 %then %do;
+    /* nothing but envelope is a real outcome - a service that aborted before
+      * writing anything - and becomes the empty object the not-found branch
+      * hands back, rather than an empty file the engine cannot open */
+    %if &size4=0 %then %do;
+      data _null_;
+        file &fref4;
+        put '{}';
+      run;
+    %end;
+    libname &outlib JSON fileref=&fref4;
+  %end;
+  %else %do;
+    libname &outlib JSON fileref=&fname2;
+  %end;
+  filename &fref3 clear;
+  filename &fref4 clear;
 %end;
 
 %if &mdebug=0 %then %do;
